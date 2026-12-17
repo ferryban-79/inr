@@ -1,0 +1,127 @@
+name: IG Pipeline (fetch + extract + upload to Mega)
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_name:
+        description: "Mega batch folder name (empty = auto timestamp)"
+        required: false
+        default: ""
+      total_chunks:
+        description: "Parallel runners (each takes every Nth link)"
+        required: false
+        default: "4"
+      workers:
+        description: "Parallel downloads inside each runner"
+        required: false
+        default: "2"
+      mega_base:
+        description: "Mega base folder"
+        required: false
+        default: "IG"
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-22.04
+    outputs:
+      batch_name:   ${{ steps.b.outputs.batch_name }}
+      chunk_matrix: ${{ steps.b.outputs.chunk_matrix }}
+      total_chunks: ${{ steps.b.outputs.total_chunks }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: b
+        env:
+          IN_NAME: ${{ github.event.inputs.batch_name }}
+          IN_CHUNKS: ${{ github.event.inputs.total_chunks }}
+        run: |
+          NAME="${IN_NAME:-Batch--$(date +'%Y-%m-%d-%A_%I-%M-%S-%p')}"
+          N="${IN_CHUNKS:-4}"
+          LINKS=$(grep -c . links.txt || true)
+          [ "$LINKS" -gt 0 ] || { echo "links.txt empty"; exit 1; }
+          [ "$N" -gt "$LINKS" ] && N="$LINKS"
+          echo "batch_name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "total_chunks=$N" >> "$GITHUB_OUTPUT"
+          echo "chunk_matrix=$(python3 -c "import json;print(json.dumps(list(range($N))))")" >> "$GITHUB_OUTPUT"
+          echo "Batch: $NAME | links: $LINKS | chunks: $N"
+
+  run:
+    needs: prepare
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: ${{ fromJSON(needs.prepare.outputs.chunk_matrix) }}
+    env:
+      BATCH_FOLDER_NAME: ${{ needs.prepare.outputs.batch_name }}
+      CHUNK_INDEX:       ${{ matrix.chunk }}
+      TOTAL_CHUNKS:      ${{ needs.prepare.outputs.total_chunks }}
+      MEGA_BASE:         ${{ github.event.inputs.mega_base || 'IG' }}
+      PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install ffmpeg + python deps
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg
+          pip install -r requirements.txt
+          pip install -U yt-dlp
+
+      - name: Install MEGAcmd
+        run: |
+          wget -q https://mega.nz/linux/repo/xUbuntu_22.04/amd64/megacmd-xUbuntu_22.04_amd64.deb
+          sudo apt-get install -y ./megacmd-xUbuntu_22.04_amd64.deb
+
+      - name: Mega login (one account, one session token)
+        env:
+          MEGA_SESSION_TOKEN: ${{ secrets.MEGA_SESSION_TOKEN }}
+        run: |
+          [ -n "$MEGA_SESSION_TOKEN" ] || { echo "MEGA_SESSION_TOKEN secret missing"; exit 1; }
+          mega-cmd > /dev/null 2>&1 &
+          sleep 8
+          mega-login "$MEGA_SESSION_TOKEN"
+          mega-whoami || { echo "Mega login failed"; exit 1; }
+
+      - name: Run pipeline (fetch -> extract -> upload per link)
+        run: python run_pipeline.py --workers "${{ github.event.inputs.workers || '2' }}"
+
+      - name: Logs
+        if: always()
+        run: tail -60 kuji_output/download.log || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nodereport-${{ matrix.chunk }}
+          path: NodeReport_*.json
+          if-no-files-found: warn
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-${{ matrix.chunk }}
+          path: kuji_output/download.log
+          if-no-files-found: ignore
+
+  summary:
+    needs: run
+    if: always()
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: reports
+          pattern: nodereport-*
+          merge-multiple: true
+      - run: python3 summary_reporter.py
