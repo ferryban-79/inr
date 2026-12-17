@@ -19,11 +19,13 @@ def _run(cmd, timeout):
 
 
 def put(local_path, remote_dir, tries=3, timeout=3600):
-    """Upload a file or folder into remote_dir (created if missing). True on success."""
+    """Upload file(s) or a folder into remote_dir (created if missing). local_path may be a
+    single path or a list of paths. True on success."""
     remote_dir = "/" + remote_dir.strip("/") + "/"
+    paths = [str(x) for x in (local_path if isinstance(local_path, (list, tuple)) else [local_path])]
     for attempt in range(1, tries + 1):
         try:
-            r = _run(["mega-put", "-c", str(local_path), remote_dir], timeout)
+            r = _run(["mega-put", "-c", *paths, remote_dir], timeout)
             if r.returncode == 0:
                 return True
             print(f"  [mega] attempt {attempt}/{tries} rc={r.returncode}: {(r.stdout + r.stderr).strip()[:300]}")

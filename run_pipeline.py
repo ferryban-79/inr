@@ -73,9 +73,18 @@ def process_and_extract(code, batch_folder_name, all_details_ref):
     run_extractor(batch_folder_name)
 
 
-def _top_dirs(batch_folder_name):
+def _snapshot(batch_folder_name):
+    """{relative path: (size, mtime_ns)} for every file under the batch folder.
+    extract-fixed.py writes ALL posts of a run into ONE shared EXTRACTED_<json-name>/ folder,
+    so 'which top-level folder is new' can't tell links apart — we diff individual files."""
     base = SCRIPT_DIR / batch_folder_name
-    return {p.name for p in base.iterdir() if p.is_dir()} if base.exists() else set()
+    out = {}
+    if base.exists():
+        for p in base.rglob("*"):
+            if p.is_file():
+                st = p.stat()
+                out[p.relative_to(base).as_posix()] = (st.st_size, st.st_mtime_ns)
+    return out
 
 
 def finish(batch_folder_name, chunk, total, ok, failed, uploaded, upload_failed):
@@ -92,7 +101,7 @@ def finish(batch_folder_name, chunk, total, ok, failed, uploaded, upload_failed)
     (SCRIPT_DIR / f"NodeReport_{chunk}.json").write_text(json.dumps({
         "timestamp": datetime.now().isoformat(timespec="seconds"), "node": chunk,
         "batch_folder": batch_folder_name, "links_assigned": total, "links_ok": ok,
-        "links_download_failed": failed, "uploaded_folders": len(uploaded),
+        "links_download_failed": failed, "uploaded_posts": len(uploaded),
         "upload_failed": upload_failed, "status": status, "files_count": files_count,
         "mega_upload": mu.enabled()}, indent=2), encoding="utf-8")
 
@@ -130,6 +139,7 @@ def main():
     total = len(codes)
     ok_count = fail_count = 0
     uploaded, upload_failed = [], []
+    uploaded_files, pending_uploads = set(), {}
     print(f"Chunk {chunk}/{os.environ.get('TOTAL_CHUNKS', '1')}: {total} link(s); "
           f"Mega upload {'ON -> /' + mu.remote_batch(batch_folder_name) if mu.enabled() else 'OFF'}")
     print(f"Downloading with {args.workers} parallel worker(s)...")
@@ -153,21 +163,42 @@ def main():
             # Serialize everything past this point — shared JSON + shared output folder.
             with _process_lock:
                 print(f"\n{'=' * 44}\n {code}\n{'=' * 44}")
-                before = _top_dirs(batch_folder_name)
+                before = _snapshot(batch_folder_name)
                 process_and_extract(code, batch_folder_name, all_details)
-                new_dirs = sorted(_top_dirs(batch_folder_name) - before)
+                after = _snapshot(batch_folder_name)
+                new_files = sorted(k for k, v in after.items()
+                                   if before.get(k) != v and "/" in k)   # per-post files (not root reports)
             ok_count += 1
-            # Upload this link's finished folder(s) to Mega right away (fetch -> extract -> upload).
+            # Upload THIS link's files to Mega right away (fetch -> extract -> upload).
+            # Remote layout: /<base>/<batch>/<shortcode>/<files>
             if mu.enabled():
-                if not new_dirs:
-                    print(f"  [mega] {code}: no new output folder to upload")
-                for d in new_dirs:
-                    if mu.put(SCRIPT_DIR / batch_folder_name / d, mu.remote_batch(batch_folder_name)):
-                        uploaded.append(d)
-                        print(f"  [mega] uploaded {d}")
-                    else:
-                        upload_failed.append(d)
-                        print(f"  [mega] ❌ upload FAILED {d}")
+                if not new_files:
+                    print(f"  [mega] {code}: no new files to upload")
+                elif mu.put([SCRIPT_DIR / batch_folder_name / k for k in new_files],
+                            f"{mu.remote_batch(batch_folder_name)}/{code}"):
+                    uploaded.append(code)
+                    uploaded_files.update(new_files)
+                    print(f"  [mega] uploaded {len(new_files)} file(s) for {code}")
+                else:
+                    upload_failed.append(code)
+                    pending_uploads[code] = new_files
+                    print(f"  [mega] ❌ upload FAILED {code} ({len(new_files)} files) — will retry at the end")
+
+    # Retry any link whose upload failed, then reconcile: upload every per-post file that never went up.
+    if mu.enabled():
+        for code, files in list(pending_uploads.items()):
+            if mu.put([SCRIPT_DIR / batch_folder_name / k for k in files],
+                      f"{mu.remote_batch(batch_folder_name)}/{code}"):
+                upload_failed.remove(code); uploaded.append(code); uploaded_files.update(files)
+                print(f"  [mega] retry OK {code}")
+        left = sorted(k for k in _snapshot(batch_folder_name) if "/" in k and k not in uploaded_files)
+        if left:
+            print(f"  [mega] {len(left)} file(s) never uploaded — sending to _leftover/chunk_{chunk}")
+            if mu.put([SCRIPT_DIR / batch_folder_name / k for k in left],
+                      f"{mu.remote_batch(batch_folder_name)}/_leftover/chunk_{chunk}"):
+                uploaded_files.update(left)
+            else:
+                upload_failed.append("_leftover")
 
     finish(batch_folder_name, chunk, total, ok_count, fail_count, uploaded, upload_failed)
     print(f"\n✅ Pipeline finished — {ok_count}/{total} links fully processed"
