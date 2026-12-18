@@ -50,22 +50,44 @@ def to_shortcode(raw: str) -> str:
     return m.group(1) if m else raw
 
 
+def _plan():
+    """Collection plan (ig_collections.load_plan) or None when there is no collections/ folder."""
+    try:
+        import ig_collections as ic
+        return ic.load_plan(SCRIPT_DIR)
+    except Exception as e:
+        print(f"⚠️  collections plan failed ({e}) — falling back to plain links.txt")
+        return None
+
+
 def read_codes():
-    if not LIST.exists():
-        return []
-    raw_lines = LIST.read_text(encoding="utf-8").splitlines()  # handles missing trailing newline fine
-    codes = []
-    for l in raw_lines:
-        if l.strip():
-            c = to_shortcode(l)
-            if c not in codes:          # drop duplicate links
-                codes.append(c)
+    plan = _plan()
+    if plan is not None:
+        # Collections mode: every collections/*/links.txt, duplicates across collections
+        # removed (a post is downloaded once), ordered by primary category.
+        codes = list(plan["codes"])
+    else:
+        if not LIST.exists():
+            return []
+        raw_lines = LIST.read_text(encoding="utf-8").splitlines()  # handles missing trailing newline fine
+        codes = []
+        for l in raw_lines:
+            if l.strip():
+                c = to_shortcode(l)
+                if c not in codes:          # drop duplicate links
+                    codes.append(c)
     # Runner chunking: worker N of M takes links N, N+M, N+2M ... (no-op when unset)
     total = int(os.environ.get("TOTAL_CHUNKS", "1") or 1)
     idx = int(os.environ.get("CHUNK_INDEX", "0") or 0)
     if total > 1:
         codes = [c for i, c in enumerate(codes) if i % total == idx]
     return codes
+
+
+def code_categories():
+    """{code: [category, ...]} (primary first) in collections mode, {} otherwise."""
+    plan = _plan()
+    return dict(plan["cats"]) if plan is not None else {}
 
 
 def find_yt_dlp_cmd():
@@ -163,7 +185,7 @@ def download_one(code, tag=""):
 
 def main():
     codes = read_codes()
-    if not LIST.exists():
+    if not LIST.exists() and _plan() is None:
         print(f"ERROR: links.txt not found at {LIST}")
         return 1
     if not codes:
