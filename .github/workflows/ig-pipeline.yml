@@ -1,4 +1,8 @@
-name: IG Pipeline (fetch + extract + upload to Mega)
+name: IG Pipeline (fetch + extract + upload to Mega, per collection)
+
+# Input: collections/<Name>__<id>/links.txt  (one folder per Instagram collection)
+#        or a plain links.txt when there is no collections/ folder.
+# Output on Mega: /<mega_base>/<batch>/<Collection>/<shortcode>/<files>   (+ _RAW, _failed, _Reports, _Index)
 
 on:
   workflow_dispatch:
@@ -8,7 +12,7 @@ on:
         required: false
         default: ""
       total_chunks:
-        description: "Parallel runners (each takes every Nth link)"
+        description: "Parallel runners (each takes every Nth link, max 256)"
         required: false
         default: "4"
       workers:
@@ -19,6 +23,18 @@ on:
         description: "Mega base folder"
         required: false
         default: "IG"
+      only_collections:
+        description: "Only these collections, comma separated (empty = all)"
+        required: false
+        default: ""
+      exclude_collections:
+        description: "Skip these collections, comma separated"
+        required: false
+        default: ""
+      multi_cat:
+        description: "Post saved in several collections: primary = upload once, copy = also mega-cp into the others"
+        required: false
+        default: "primary"
 
 permissions:
   contents: read
@@ -30,8 +46,14 @@ jobs:
       batch_name:   ${{ steps.b.outputs.batch_name }}
       chunk_matrix: ${{ steps.b.outputs.chunk_matrix }}
       total_chunks: ${{ steps.b.outputs.total_chunks }}
+    env:
+      ONLY_COLLECTIONS:    ${{ github.event.inputs.only_collections }}
+      EXCLUDE_COLLECTIONS: ${{ github.event.inputs.exclude_collections }}
+      MEGA_BASE:           ${{ github.event.inputs.mega_base || 'IG' }}
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
+
       - id: b
         env:
           IN_NAME: ${{ github.event.inputs.batch_name }}
@@ -39,13 +61,35 @@ jobs:
         run: |
           NAME="${IN_NAME:-Batch--$(date +'%Y-%m-%d-%A_%I-%M-%S-%p')}"
           N="${IN_CHUNKS:-4}"
-          LINKS=$(grep -c . links.txt || true)
-          [ "$LINKS" -gt 0 ] || { echo "links.txt empty"; exit 1; }
+          python3 ig_collections.py plan | tee plan.json
+          LINKS=$(python3 ig_collections.py count)
+          [ "${LINKS:-0}" -gt 0 ] || { echo "No links (collections/ filter matched nothing, or links.txt empty)"; exit 1; }
           [ "$N" -gt "$LINKS" ] && N="$LINKS"
+          [ "$N" -gt 256 ] && N=256
           echo "batch_name=$NAME" >> "$GITHUB_OUTPUT"
           echo "total_chunks=$N" >> "$GITHUB_OUTPUT"
           echo "chunk_matrix=$(python3 -c "import json;print(json.dumps(list(range($N))))")" >> "$GITHUB_OUTPUT"
-          echo "Batch: $NAME | links: $LINKS | chunks: $N"
+          echo "Batch: $NAME | unique links: $LINKS | chunks: $N"
+
+      # Create every category folder ONCE, before the parallel runners start. Mega allows two
+      # folders with the same name side by side, so runners creating "Cinema" at the same time
+      # could split one collection into two folders.
+      - name: Install MEGAcmd
+        run: |
+          wget -q https://mega.nz/linux/repo/xUbuntu_22.04/amd64/megacmd-xUbuntu_22.04_amd64.deb
+          sudo apt-get install -y ./megacmd-xUbuntu_22.04_amd64.deb
+
+      - name: Mega login + pre-create category folders
+        env:
+          MEGA_SESSION_TOKEN: ${{ secrets.MEGA_SESSION_TOKEN }}
+          BATCH: ${{ steps.b.outputs.batch_name }}
+        run: |
+          [ -n "$MEGA_SESSION_TOKEN" ] || { echo "MEGA_SESSION_TOKEN secret missing"; exit 1; }
+          mega-cmd > /dev/null 2>&1 &
+          sleep 8
+          mega-login "$MEGA_SESSION_TOKEN"
+          mega-whoami || { echo "Mega login failed"; exit 1; }
+          python3 ig_collections.py mega-mkdirs "$MEGA_BASE/$BATCH"
 
   run:
     needs: prepare
@@ -56,10 +100,13 @@ jobs:
       matrix:
         chunk: ${{ fromJSON(needs.prepare.outputs.chunk_matrix) }}
     env:
-      BATCH_FOLDER_NAME: ${{ needs.prepare.outputs.batch_name }}
-      CHUNK_INDEX:       ${{ matrix.chunk }}
-      TOTAL_CHUNKS:      ${{ needs.prepare.outputs.total_chunks }}
-      MEGA_BASE:         ${{ github.event.inputs.mega_base || 'IG' }}
+      BATCH_FOLDER_NAME:   ${{ needs.prepare.outputs.batch_name }}
+      CHUNK_INDEX:         ${{ matrix.chunk }}
+      TOTAL_CHUNKS:        ${{ needs.prepare.outputs.total_chunks }}
+      MEGA_BASE:           ${{ github.event.inputs.mega_base || 'IG' }}
+      ONLY_COLLECTIONS:    ${{ github.event.inputs.only_collections }}
+      EXCLUDE_COLLECTIONS: ${{ github.event.inputs.exclude_collections }}
+      MULTI_CAT:           ${{ github.event.inputs.multi_cat || 'primary' }}
       PYTHONUTF8: "1"
       PYTHONUNBUFFERED: "1"
     steps:
@@ -93,7 +140,9 @@ jobs:
           mega-whoami || { echo "Mega login failed"; exit 1; }
 
       - name: Run pipeline (fetch -> extract -> upload per link)
-        run: python run_pipeline.py --workers "${{ github.event.inputs.workers || '2' }}"
+        env:
+          WORKERS: ${{ github.event.inputs.workers || '2' }}
+        run: python run_pipeline.py --workers "$WORKERS"
 
       - name: Logs
         if: always()
@@ -125,3 +174,9 @@ jobs:
           pattern: nodereport-*
           merge-multiple: true
       - run: python3 summary_reporter.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: failed-links
+          path: failed_links_out
+          if-no-files-found: ignore
